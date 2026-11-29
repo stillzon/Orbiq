@@ -458,22 +458,72 @@ pub fn install_thumbnails() -> Result<String, String> {
         &exe_str,
         "/f",
     ])?;
+    run_reg(&[
+        "add",
+        "HKCU\\Software\\Orbiq",
+        "/v",
+        "RegVersion",
+        "/t",
+        "REG_SZ",
+        "/d",
+        "2",
+        "/f",
+    ])?;
 
+    // Register COM Thumbnail Provider with DisableProcessIsolation=1 so Explorer
+    // allows spawning Orbiq.exe and GPU rendering without prevhost.exe sandbox denial
     let clsid_key = format!("HKCU\\Software\\Classes\\CLSID\\{CLSID_ORBIQ_THUMB}");
     let inproc_key = format!("{clsid_key}\\InprocServer32");
     run_reg(&["add", &clsid_key, "/ve", "/t", "REG_SZ", "/d", "Orbiq 3D Thumbnail Provider", "/f"])?;
+    run_reg(&["add", &clsid_key, "/v", "DisableProcessIsolation", "/t", "REG_DWORD", "/d", "1", "/f"])?;
     run_reg(&["add", &inproc_key, "/ve", "/t", "REG_SZ", "/d", &dll_str, "/f"])?;
     run_reg(&["add", &inproc_key, "/v", "ThreadingModel", "/t", "REG_SZ", "/d", "Apartment", "/f"])?;
+
+    // Register "Open With -> Orbiq" application & ProgID
+    let open_cmd = format!("\"{exe_str}\" \"%1\"");
+    let icon_val = format!("\"{exe_str}\",0");
+    let app_key = "HKCU\\Software\\Classes\\Applications\\Orbiq.exe";
+    run_reg(&["add", app_key, "/v", "FriendlyAppName", "/t", "REG_SZ", "/d", "Orbiq", "/f"])?;
+    run_reg(&["add", &format!("{app_key}\\DefaultIcon"), "/ve", "/t", "REG_SZ", "/d", &icon_val, "/f"])?;
+    run_reg(&["add", &format!("{app_key}\\shell\\open"), "/v", "FriendlyAppName", "/t", "REG_SZ", "/d", "Orbiq", "/f"])?;
+    run_reg(&["add", &format!("{app_key}\\shell\\open\\command"), "/ve", "/t", "REG_SZ", "/d", &open_cmd, "/f"])?;
+
+    let prog_key = "HKCU\\Software\\Classes\\Orbiq.Model";
+    run_reg(&["add", prog_key, "/ve", "/t", "REG_SZ", "/d", "Orbiq 3D Model", "/f"])?;
+    run_reg(&["add", &format!("{prog_key}\\DefaultIcon"), "/ve", "/t", "REG_SZ", "/d", &icon_val, "/f"])?;
+    run_reg(&["add", &format!("{prog_key}\\shell\\open\\command"), "/ve", "/t", "REG_SZ", "/d", &open_cmd, "/f"])?;
+    run_reg(&[
+        "add",
+        &format!("{prog_key}\\ShellEx\\{IID_ITHUMBNAIL_PROVIDER_SHELLEX}"),
+        "/ve",
+        "/t",
+        "REG_SZ",
+        "/d",
+        CLSID_ORBIQ_THUMB,
+        "/f",
+    ])?;
 
     for ext in ALL_3D_EXTENSIONS {
         let shellex = format!(
             "HKCU\\Software\\Classes\\.{ext}\\ShellEx\\{IID_ITHUMBNAIL_PROVIDER_SHELLEX}"
         );
         run_reg(&["add", &shellex, "/ve", "/t", "REG_SZ", "/d", CLSID_ORBIQ_THUMB, "/f"])?;
+
+        // Show Orbiq in Windows "Open With" menu for every 3D format
+        let open_with_progids = format!("HKCU\\Software\\Classes\\.{ext}\\OpenWithProgids");
+        run_reg(&["add", &open_with_progids, "/v", "Orbiq.Model", "/t", "REG_NONE", "/f"])?;
+
+        let supported = format!("{app_key}\\SupportedTypes");
+        run_reg(&["add", &supported, "/v", &format!(".{ext}"), "/t", "REG_SZ", "/d", "", "/f"])?;
     }
 
+    // Notify Windows Explorer to refresh file associations & thumbnail cache
     let _ = std::process::Command::new("ie4uinit.exe")
         .arg("-show")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let _ = std::process::Command::new("ie4uinit.exe")
+        .arg("-ClearIconCache")
         .creation_flags(CREATE_NO_WINDOW)
         .output();
 
@@ -552,7 +602,16 @@ pub fn ensure_thumbnails_registered_silent() {
                     && String::from_utf8_lossy(&o.stdout).contains(exe_str.as_ref())
             })
             .unwrap_or(false);
-        if !dll_ok || !reg_ok {
+        let ver_ok = std::process::Command::new("reg")
+            .args(["query", "HKCU\\Software\\Orbiq", "/v", "RegVersion"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| {
+                o.status.success()
+                    && String::from_utf8_lossy(&o.stdout).contains("REG_SZ    2")
+            })
+            .unwrap_or(false);
+        if !dll_ok || !reg_ok || !ver_ok {
             let _ = install_thumbnails();
         }
     }

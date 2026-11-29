@@ -49,14 +49,13 @@ static std::wstring infer_ext_from_header(const uint8_t* d, size_t n) {
     return L".obj";
 }
 
-class OrbiqThumbProvider : public IInitializeWithFile, public IInitializeWithStream, public IThumbnailProvider {
+class OrbiqThumbProvider : public IInitializeWithFile, public IInitializeWithItem, public IThumbnailProvider {
 public:
     OrbiqThumbProvider() : m_ref(1) {
         g_dllRef.fetch_add(1, std::memory_order_relaxed);
     }
 
     ~OrbiqThumbProvider() {
-        clear_temp_input();
         g_dllRef.fetch_sub(1, std::memory_order_relaxed);
     }
 
@@ -67,8 +66,8 @@ public:
             *ppv = static_cast<IThumbnailProvider*>(this);
         } else if (IsEqualIID(riid, IID_IInitializeWithFile)) {
             *ppv = static_cast<IInitializeWithFile*>(this);
-        } else if (IsEqualIID(riid, IID_IInitializeWithStream)) {
-            *ppv = static_cast<IInitializeWithStream*>(this);
+        } else if (IsEqualIID(riid, IID_IInitializeWithItem)) {
+            *ppv = static_cast<IInitializeWithItem*>(this);
         } else {
             return E_NOINTERFACE;
         }
@@ -88,58 +87,17 @@ public:
 
     HRESULT STDMETHODCALLTYPE Initialize(LPCWSTR pszFilePath, DWORD) override {
         if (!pszFilePath || !*pszFilePath) return E_INVALIDARG;
-        clear_temp_input();
         m_filePath = pszFilePath;
-        m_isTempInput = false;
         return S_OK;
     }
 
-    HRESULT STDMETHODCALLTYPE Initialize(IStream* pstream, DWORD) override {
-        if (!pstream) return E_INVALIDARG;
-        clear_temp_input();
-
-        STATSTG st{};
-        std::wstring ext;
-        if (SUCCEEDED(pstream->Stat(&st, STATFLAG_DEFAULT)) && st.pwcsName) {
-            const wchar_t* dot = wcsrchr(st.pwcsName, L'.');
-            if (dot) ext = dot;
-            CoTaskMemFree(st.pwcsName);
-        }
-
-        LARGE_INTEGER zero{};
-        pstream->Seek(zero, STREAM_SEEK_SET, nullptr);
-
-        std::vector<uint8_t> buf;
-        uint8_t chunk[65536];
-        ULONG readBytes = 0;
-        while (SUCCEEDED(pstream->Read(chunk, sizeof(chunk), &readBytes)) && readBytes > 0) {
-            buf.insert(buf.end(), chunk, chunk + readBytes);
-            if (buf.size() > 512ULL * 1024ULL * 1024ULL) break;
-        }
-        if (buf.empty()) return E_FAIL;
-
-        if (ext.empty()) {
-            ext = infer_ext_from_header(buf.data(), buf.size());
-        }
-
-        wchar_t tmpDir[MAX_PATH]{};
-        GetTempPathW(MAX_PATH, tmpDir);
-        wchar_t tmpName[MAX_PATH]{};
-        swprintf(tmpName, MAX_PATH, L"%sorbiq_in_%lu_%lu%s",
-                 tmpDir, GetCurrentProcessId(), GetCurrentThreadId(), ext.c_str());
-
-        HANDLE hFile = CreateFileW(tmpName, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
-        if (hFile == INVALID_HANDLE_VALUE) return E_FAIL;
-        DWORD written = 0;
-        BOOL ok = WriteFile(hFile, buf.data(), static_cast<DWORD>(buf.size()), &written, nullptr);
-        CloseHandle(hFile);
-        if (!ok || written != buf.size()) {
-            DeleteFileW(tmpName);
-            return E_FAIL;
-        }
-
-        m_filePath = tmpName;
-        m_isTempInput = true;
+    HRESULT STDMETHODCALLTYPE Initialize(IShellItem* psi, DWORD) override {
+        if (!psi) return E_INVALIDARG;
+        PWSTR path = nullptr;
+        HRESULT hr = psi->GetDisplayName(SIGDN_FILESYSPATH, &path);
+        if (FAILED(hr) || !path) return E_FAIL;
+        m_filePath = path;
+        CoTaskMemFree(path);
         return S_OK;
     }
 
@@ -208,15 +166,6 @@ public:
 private:
     std::atomic<long> m_ref;
     std::wstring m_filePath;
-    bool m_isTempInput = false;
-
-    void clear_temp_input() {
-        if (m_isTempInput && !m_filePath.empty()) {
-            DeleteFileW(m_filePath.c_str());
-        }
-        m_filePath.clear();
-        m_isTempInput = false;
-    }
 
     static HRESULT load_png_to_hbitmap(const wchar_t* pngPath, HBITMAP* phbmp) {
         IWICImagingFactory* factory = nullptr;
