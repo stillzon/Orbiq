@@ -18,6 +18,7 @@ zstd = "0.13"
 
 [patch.crates-io]
 xattr = { path = "patches/xattr" }
+gpui = { path = "patches/gpui" }
 
 [profile.release]
 opt-level = 3
