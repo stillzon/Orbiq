@@ -126,37 +126,39 @@ public:
 
         wchar_t tmpDir[MAX_PATH]{};
         GetTempPathW(MAX_PATH, tmpDir);
-        wchar_t outPng[MAX_PATH]{};
-        swprintf(outPng, MAX_PATH, L"%sorbiq_out_%lu_%lu.png",
-                 tmpDir, GetCurrentProcessId(), GetCurrentThreadId());
+        std::wstring outPng = std::wstring(tmpDir) + L"orbiq_out_" +
+                              std::to_wstring(GetCurrentProcessId()) + L"_" +
+                              std::to_wstring(GetCurrentThreadId()) + L".png";
 
         UINT clamped = cx < 64 ? 64 : (cx > 1024 ? 1024 : cx);
-        wchar_t cmd[2048]{};
-        swprintf(cmd, 2048, L"\"%s\" --thumbnail \"%s\" \"%s\" %u",
-                 orbiqExe.c_str(), m_filePath.c_str(), outPng, clamped);
+        std::wstring cmdStr = L"\"" + orbiqExe + L"\" --thumbnail \"" + m_filePath +
+                              L"\" \"" + outPng + L"\" " + std::to_wstring(clamped);
+        std::vector<wchar_t> cmdBuf(cmdStr.begin(), cmdStr.end());
+        cmdBuf.push_back(L'\0');
 
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         si.dwFlags = STARTF_USESHOWWINDOW;
         si.wShowWindow = SW_HIDE;
         PROCESS_INFORMATION pi{};
-        if (!CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        if (!CreateProcessW(orbiqExe.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE,
+                            CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
             return E_FAIL;
         }
 
-        DWORD wait = WaitForSingleObject(pi.hProcess, 20000);
+        DWORD wait = WaitForSingleObject(pi.hProcess, 25000);
         DWORD exitCode = 1;
         GetExitCodeProcess(pi.hProcess, &exitCode);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
 
         if (wait != WAIT_OBJECT_0 || exitCode != 0) {
-            DeleteFileW(outPng);
+            DeleteFileW(outPng.c_str());
             return E_FAIL;
         }
 
-        HRESULT hr = load_png_to_hbitmap(outPng, phbmp);
-        DeleteFileW(outPng);
+        HRESULT hr = load_png_to_hbitmap(outPng.c_str(), phbmp);
+        DeleteFileW(outPng.c_str());
         if (SUCCEEDED(hr)) {
             *pdwAlpha = WTSAT_ARGB;
         }

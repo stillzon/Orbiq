@@ -466,7 +466,7 @@ pub fn install_thumbnails() -> Result<String, String> {
         "/t",
         "REG_SZ",
         "/d",
-        "2",
+        "3",
         "/f",
     ])?;
 
@@ -479,7 +479,7 @@ pub fn install_thumbnails() -> Result<String, String> {
     run_reg(&["add", &inproc_key, "/ve", "/t", "REG_SZ", "/d", &dll_str, "/f"])?;
     run_reg(&["add", &inproc_key, "/v", "ThreadingModel", "/t", "REG_SZ", "/d", "Apartment", "/f"])?;
 
-    // Register "Open With -> Orbiq" application & ProgID
+    // Register "Open With -> Orbiq" application & ProgID (both with ThumbnailProvider ShellEx!)
     let open_cmd = format!("\"{exe_str}\" \"%1\"");
     let icon_val = format!("\"{exe_str}\",0");
     let app_key = "HKCU\\Software\\Classes\\Applications\\Orbiq.exe";
@@ -487,6 +487,16 @@ pub fn install_thumbnails() -> Result<String, String> {
     run_reg(&["add", &format!("{app_key}\\DefaultIcon"), "/ve", "/t", "REG_SZ", "/d", &icon_val, "/f"])?;
     run_reg(&["add", &format!("{app_key}\\shell\\open"), "/v", "FriendlyAppName", "/t", "REG_SZ", "/d", "Orbiq", "/f"])?;
     run_reg(&["add", &format!("{app_key}\\shell\\open\\command"), "/ve", "/t", "REG_SZ", "/d", &open_cmd, "/f"])?;
+    run_reg(&[
+        "add",
+        &format!("{app_key}\\ShellEx\\{IID_ITHUMBNAIL_PROVIDER_SHELLEX}"),
+        "/ve",
+        "/t",
+        "REG_SZ",
+        "/d",
+        CLSID_ORBIQ_THUMB,
+        "/f",
+    ])?;
 
     let prog_key = "HKCU\\Software\\Classes\\Orbiq.Model";
     run_reg(&["add", prog_key, "/ve", "/t", "REG_SZ", "/d", "Orbiq 3D Model", "/f"])?;
@@ -509,12 +519,26 @@ pub fn install_thumbnails() -> Result<String, String> {
         );
         run_reg(&["add", &shellex, "/ve", "/t", "REG_SZ", "/d", CLSID_ORBIQ_THUMB, "/f"])?;
 
+        let sys_assoc = format!(
+            "HKCU\\Software\\Classes\\SystemFileAssociations\\.{ext}\\ShellEx\\{IID_ITHUMBNAIL_PROVIDER_SHELLEX}"
+        );
+        run_reg(&["add", &sys_assoc, "/ve", "/t", "REG_SZ", "/d", CLSID_ORBIQ_THUMB, "/f"])?;
+
         // Show Orbiq in Windows "Open With" menu for every 3D format
         let open_with_progids = format!("HKCU\\Software\\Classes\\.{ext}\\OpenWithProgids");
         run_reg(&["add", &open_with_progids, "/v", "Orbiq.Model", "/t", "REG_NONE", "/f"])?;
 
         let supported = format!("{app_key}\\SupportedTypes");
         run_reg(&["add", &supported, "/v", &format!(".{ext}"), "/t", "REG_SZ", "/d", "", "/f"])?;
+    }
+
+    // Notify Windows Explorer directly via SHChangeNotify(SHCNE_ASSOCCHANGED)
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHChangeNotify(wEventId: i32, uFlags: u32, dwItem1: *const u8, dwItem2: *const u8);
+    }
+    unsafe {
+        SHChangeNotify(0x0800_0000, 0x0000, std::ptr::null(), std::ptr::null());
     }
 
     // Notify Windows Explorer to refresh file associations & thumbnail cache
@@ -608,7 +632,7 @@ pub fn ensure_thumbnails_registered_silent() {
             .output()
             .map(|o| {
                 o.status.success()
-                    && String::from_utf8_lossy(&o.stdout).contains("REG_SZ    2")
+                    && String::from_utf8_lossy(&o.stdout).contains("REG_SZ    3")
             })
             .unwrap_or(false);
         if !dll_ok || !reg_ok || !ver_ok {
