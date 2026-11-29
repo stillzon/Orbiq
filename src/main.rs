@@ -13,12 +13,14 @@ use image::{Frame, RgbaImage};
 use renderer::Renderer3D;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 struct OrbiqApp {
     renderer: Option<Renderer3D>,
     current_image: Option<Arc<RenderImage>>,
     prev_image: Option<Arc<RenderImage>>,
     error_msg: Option<String>,
+    loading_name: Option<String>,
     empty: bool,
 
     // Camera state
@@ -43,13 +45,14 @@ struct OrbiqApp {
 }
 
 impl OrbiqApp {
-    fn new(initial_file: Option<PathBuf>) -> Self {
+    fn new(initial_file: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let renderer = Renderer3D::new().ok();
         let mut app = Self {
             renderer,
             current_image: None,
             prev_image: None,
             error_msg: None,
+            loading_name: None,
             empty: true,
             yaw: 0.65,
             pitch: 0.35,
@@ -67,31 +70,61 @@ impl OrbiqApp {
             dirty: true,
         };
         if let Some(path) = initial_file {
-            app.load_file(path);
+            app.load_file_async(path, cx);
         }
         app
     }
 
-    fn load_file(&mut self, path: PathBuf) {
+    fn load_file_async(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Model")
+            .to_string();
         self.error_msg = None;
-        match model::load_model(&path) {
-            Ok(scene) => {
-                self.default_target = scene.target;
-                self.default_distance = scene.default_distance;
-                self.target = scene.target;
-                self.distance = scene.default_distance;
-                self.yaw = 0.65;
-                self.pitch = 0.35;
-                if let Some(r) = &mut self.renderer {
-                    r.upload_scene(scene);
+        self.loading_name = Some(name);
+        cx.notify();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = model::load_model(&path);
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this, cx| loop {
+            match rx.try_recv() {
+                Ok(result) => {
+                    let _ = this.update(cx, |app, cx| {
+                        app.loading_name = None;
+                        match result {
+                            Ok(scene) => {
+                                app.default_target = scene.target;
+                                app.default_distance = scene.default_distance;
+                                app.target = scene.target;
+                                app.distance = scene.default_distance;
+                                app.yaw = 0.65;
+                                app.pitch = 0.35;
+                                if let Some(r) = &mut app.renderer {
+                                    r.upload_scene(scene);
+                                }
+                                app.empty = false;
+                                app.dirty = true;
+                            }
+                            Err(err) => {
+                                app.error_msg = Some(err);
+                            }
+                        }
+                        cx.notify();
+                    });
+                    break;
                 }
-                self.empty = false;
-                self.dirty = true;
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    cx.background_executor().timer(Duration::from_millis(16)).await;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
             }
-            Err(err) => {
-                self.error_msg = Some(err);
-            }
-        }
+        })
+        .detach();
     }
 
     fn reset_camera(&mut self) {
@@ -161,13 +194,17 @@ impl Render for OrbiqApp {
             .bg(rgb(0x07080c))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _win, cx| {
                 if let Some(first) = paths.paths().first() {
-                    this.load_file(first.clone());
-                    cx.notify();
+                    this.load_file_async(first.clone(), cx);
                 }
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, _win, _cx| {
+                cx.listener(|this, ev: &MouseDownEvent, _win, cx| {
+                    if ev.click_count >= 2 && !this.dragging_slider {
+                        this.reset_camera();
+                        cx.notify();
+                        return;
+                    }
                     if !this.dragging_slider {
                         this.dragging_orbit = true;
                         this.last_mouse = Some((f32::from(ev.position.x), f32::from(ev.position.y)));
@@ -203,7 +240,6 @@ impl Render for OrbiqApp {
                 if this.dragging_slider {
                     let vp = win.viewport_size();
                     let center_x = f32::from(vp.width) * 0.5;
-                    // Slider track spans roughly [center_x - 115, center_x + 73]
                     let track_left = center_x - 116.0;
                     let ratio = ((mx - track_left) / 188.0).clamp(0.0, 1.0);
                     this.sun_angle_deg = ratio * 360.0;
@@ -236,18 +272,37 @@ impl Render for OrbiqApp {
             .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _win, cx| {
                 let delta = ev.delta.pixel_delta(px(16.0));
                 let dy = f32::from(delta.y);
-                this.distance = (this.distance * (1.0 - dy * 0.0025)).clamp(0.6, 25.0);
+                this.distance = (this.distance * (1.0 - dy * 0.0025)).clamp(0.4, 25.0);
                 this.dirty = true;
                 cx.notify();
             }))
             // 3D Viewport Image
             .children(self.current_image.as_ref().map(|img_arc| {
-                img(img_arc.clone())
-                    .id("viewport-img")
-                    .size_full()
+                img(img_arc.clone()).id("viewport-img").size_full()
+            }))
+            // Instant loading overlay (window opens immediately!)
+            .children(self.loading_name.as_ref().map(|name| {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .px(px(18.0))
+                            .py(px(10.0))
+                            .rounded_full()
+                            .bg(rgba(0x12151dd8))
+                            .border_1()
+                            .border_color(rgba(0xffffff1a))
+                            .text_color(rgba(0xe6ecf5cc))
+                            .text_sm()
+                            .child(format!("Loading {name}...")),
+                    )
             }))
             // Empty / Drop prompt when no model is loaded
-            .when(self.empty, |parent| {
+            .when(self.empty && self.loading_name.is_none(), |parent| {
                 parent.child(
                     div()
                         .size_full()
@@ -409,7 +464,7 @@ fn main() {
 
         let file_for_win = file_arg.clone();
         cx.open_window(opts, move |_win, cx| {
-            cx.new(move |_| OrbiqApp::new(file_for_win))
+            cx.new(move |cx| OrbiqApp::new(file_for_win, cx))
         })
         .expect("Failed to open Orbiq window");
     });

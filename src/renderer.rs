@@ -427,7 +427,6 @@ impl Renderer3D {
         let g_idx: [u32; 6] = [0, 2, 1, 0, 3, 2];
         let ground_part = Self::build_gpu_part(
             &device,
-            &queue,
             &bgl,
             &shadow_bgl,
             &sampler,
@@ -439,7 +438,7 @@ impl Renderer3D {
             [1.0; 4],
             1.0,
             0.0,
-            None,
+            false,
         );
 
         Ok(Self {
@@ -468,19 +467,18 @@ impl Renderer3D {
     #[allow(clippy::too_many_arguments)]
     fn build_gpu_part(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         bgl: &wgpu::BindGroupLayout,
         shadow_bgl: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
         shadow_view: &wgpu::TextureView,
         shadow_sampler: &wgpu::Sampler,
-        white_view: &wgpu::TextureView,
+        tex_view: &wgpu::TextureView,
         vertices: &[Vertex],
         indices: &[u32],
         base_color: [f32; 4],
         roughness: f32,
         metallic: f32,
-        texture: Option<(u32, u32, Vec<u8>)>,
+        has_tex: bool,
     ) -> GpuPart {
         let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
@@ -499,29 +497,7 @@ impl Renderer3D {
             mapped_at_creation: false,
         });
 
-        let has_texture = if texture.is_some() { 1.0 } else { 0.0 };
-        let owned_view;
-        let tex_view = if let Some((w, h, data)) = texture {
-            let tex = device.create_texture_with_data(
-                queue,
-                &wgpu::TextureDescriptor {
-                    label: None,
-                    size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                },
-                wgpu::util::TextureDataOrder::LayerMajor,
-                &data,
-            );
-            owned_view = tex.create_view(&Default::default());
-            &owned_view
-        } else {
-            white_view
-        };
+        let has_texture = if has_tex { 1.0 } else { 0.0 };
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -560,22 +536,54 @@ impl Renderer3D {
 
     pub fn upload_scene(&mut self, scene: LoadedScene) {
         self.parts.clear();
+
+        // Upload each unique texture ONCE and share across all parts
+        let uploaded_views: Vec<wgpu::TextureView> = scene
+            .textures
+            .into_iter()
+            .map(|td| {
+                let tex = self.device.create_texture_with_data(
+                    &self.queue,
+                    &wgpu::TextureDescriptor {
+                        label: None,
+                        size: wgpu::Extent3d {
+                            width: td.width.max(1),
+                            height: td.height.max(1),
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    },
+                    wgpu::util::TextureDataOrder::LayerMajor,
+                    &td.rgba,
+                );
+                tex.create_view(&Default::default())
+            })
+            .collect();
+
         for part in scene.parts {
+            let (tex_view, has_tex) = match part.material.texture_idx.and_then(|i| uploaded_views.get(i)) {
+                Some(v) => (v, true),
+                None => (&self.white_tex_view, false),
+            };
             let gpu = Self::build_gpu_part(
                 &self.device,
-                &self.queue,
                 &self.bgl,
                 &self.shadow_bgl,
                 &self.sampler,
                 &self.shadow_view,
                 &self.shadow_sampler,
-                &self.white_tex_view,
+                tex_view,
                 &part.vertices,
                 &part.indices,
                 part.material.base_color,
                 part.material.roughness,
                 part.material.metallic,
-                part.material.texture,
+                has_tex,
             );
             self.parts.push(gpu);
         }
@@ -818,6 +826,7 @@ mod tests {
     fn test_render_with_and_without_sun() {
         let mut r = Renderer3D::new().expect("Renderer3D::new failed");
         let scene = LoadedScene {
+            textures: Vec::new(),
             parts: vec![MeshPart {
                 vertices: vec![
                     Vertex { pos: [-0.5, 0.0, 0.0], normal: [0.0, 1.0, 0.0], uv: [0.0, 0.0] },
@@ -829,7 +838,7 @@ mod tests {
                     base_color: [0.8, 0.8, 0.8, 1.0],
                     roughness: 0.5,
                     metallic: 0.1,
-                    texture: None,
+                    texture_idx: None,
                 },
             }],
             target: Vec3::new(0.0, 0.5, 0.0),
@@ -840,5 +849,39 @@ mod tests {
         assert_eq!(off.len(), 256 * 256 * 4);
         let on = r.render(256, 256, 0.5, 0.3, 3.0, Vec3::new(0.0, 0.5, 0.0), true, 135.0);
         assert_eq!(on.len(), 256 * 256 * 4);
+    }
+
+    #[test]
+    fn test_blend_ship_and_cart_speed_and_render() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        for (name, out_png) in [
+            ("Coffee_Cart_CC0.blend", "/tmp/orbiq_cart_check.png"),
+            ("Ship_Pinnace_CC0.blend", "/tmp/orbiq_ship_check.png"),
+        ] {
+            let p = std::path::PathBuf::from(&home).join("Desktop").join(name);
+            if !p.exists() {
+                continue;
+            }
+            let t0 = std::time::Instant::now();
+            let scene = crate::model::load_model(&p).expect("load_model failed");
+            let cold = t0.elapsed();
+            let n_tex = scene.textures.len();
+            let n_parts = scene.parts.len();
+            let target = scene.target;
+            let dist = scene.default_distance;
+            assert!(n_tex > 0, "{name} should have textures");
+            assert!(n_parts > 0, "{name} should have parts");
+
+            let t1 = std::time::Instant::now();
+            let _cached = crate::model::load_model(&p).expect("cached load_model failed");
+            let warm = t1.elapsed();
+            println!("{name}: cold={cold:.2?}, warm(cached)={warm:.2?}, parts={n_parts}, textures={n_tex}");
+
+            let mut r = Renderer3D::new().expect("Renderer3D::new failed");
+            r.upload_scene(scene);
+            let pixels = r.render(960, 600, 0.85, 0.32, dist, target, true, 50.0);
+            let img = image::RgbaImage::from_raw(960, 600, pixels).unwrap();
+            let _ = img.save(out_png);
+        }
     }
 }
