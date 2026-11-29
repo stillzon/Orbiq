@@ -8,8 +8,8 @@ struct Uniforms {
     sun_view_proj: mat4x4<f32>,
     cam_pos: vec4<f32>,
     sun_dir: vec4<f32>,      // xyz = normalized dir toward sun, w = sun_enabled (0 or 1)
-    base_color: vec4<f32>,   // rgba
-    mat_params: vec4<f32>,   // x = roughness, y = metallic, z = has_texture, w = is_ground
+    base_color: vec4<f32>,   // rgba (linear)
+    mat_params: vec4<f32>,   // x = roughness, y = metallic, z = tex_flags (bit0=base, bit1=mr), w = is_ground
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -17,6 +17,7 @@ struct Uniforms {
 @group(0) @binding(2) var s_color: sampler;
 @group(0) @binding(3) var t_shadow: texture_depth_2d;
 @group(0) @binding(4) var s_shadow: sampler_comparison;
+@group(0) @binding(5) var t_mr: texture_2d<f32>;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -69,13 +70,66 @@ fn calc_shadow(shadow_pos: vec4<f32>) -> f32 {
     return sum / 9.0;
 }
 
-fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
-    let a = 2.51;
-    let b = 0.03;
-    let c = 2.43;
-    let d = 0.59;
-    let e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+// Blender Material Preview / Studio LookDev procedural environment dome
+fn sample_studio_env(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let d = normalize(dir);
+    let up = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
+    // Neutral studio sky-to-ground gradient matching Blender's LookDev HDRI
+    let ground = vec3<f32>(0.22, 0.21, 0.20);
+    let horizon = vec3<f32>(0.68, 0.70, 0.72);
+    let zenith = vec3<f32>(0.85, 0.88, 0.94);
+    var env = mix(ground, horizon, smoothstep(0.0, 0.52, up));
+    env = mix(env, zenith, smoothstep(0.50, 1.0, up));
+
+    // Soft studio key & rim softboxes for realistic metallic & glossy reflections
+    let sharp = mix(28.0, 2.2, roughness * roughness);
+    let box1 = pow(max(dot(d, normalize(vec3<f32>(0.55, 0.72, 0.42))), 0.0), sharp) * mix(1.35, 0.25, roughness);
+    let box2 = pow(max(dot(d, normalize(vec3<f32>(-0.68, 0.48, -0.55))), 0.0), sharp) * mix(0.85, 0.18, roughness);
+    let box3 = pow(max(dot(d, normalize(vec3<f32>(-0.25, 0.85, 0.46))), 0.0), sharp * 0.7) * mix(0.55, 0.15, roughness);
+    env = env + vec3<f32>(1.0, 0.98, 0.95) * box1 + vec3<f32>(0.88, 0.93, 1.0) * box2 + vec3<f32>(0.96, 0.96, 0.98) * box3;
+    return env;
+}
+
+// Khronos PBR Neutral tone mapper (preserves exact Blender Material Preview hues & crisp whites)
+fn pbr_neutral_tonemap(color_in: vec3<f32>) -> vec3<f32> {
+    let start_compression = 0.8 - 0.04;
+    let desaturation = 0.15;
+    let x = min(color_in.r, min(color_in.g, color_in.b));
+    var offset = 0.04;
+    if (x < 0.08) {
+        offset = x - 6.25 * x * x;
+    }
+    var color = color_in - vec3<f32>(offset);
+    let peak = max(color.r, max(color.g, color.b));
+    if (peak < start_compression) {
+        return max(color, vec3<f32>(0.0));
+    }
+    let d = 1.0 - start_compression;
+    let new_peak = 1.0 - d * d / (peak + d - start_compression);
+    color = color * (new_peak / peak);
+    let g = 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0);
+    return clamp(mix(color, vec3<f32>(new_peak), g), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn ggx_spec(N: vec3<f32>, V: vec3<f32>, L: vec3<f32>, roughness: f32, F0: vec3<f32>) -> vec3<f32> {
+    let H = normalize(V + L);
+    let ndh = max(dot(N, H), 0.0);
+    let ndl = max(dot(N, L), 0.0);
+    let ndv = max(dot(N, V), 0.001);
+    let vdh = max(dot(V, H), 0.0);
+
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    let D = a2 / max(3.14159265 * denom * denom, 0.0001);
+
+    let k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
+    let gv = ndv / (ndv * (1.0 - k) + k);
+    let gl = ndl / (ndl * (1.0 - k) + k);
+    let G = gv * gl;
+
+    let F = F0 + (vec3<f32>(1.0) - F0) * pow(1.0 - vdh, 5.0);
+    return (D * G * F) / max(4.0 * ndv * ndl, 0.001) * ndl;
 }
 
 @fragment
@@ -86,14 +140,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (u.mat_params.w > 0.5) {
         let dist = length(in.world_pos.xz);
         let fade = 1.0 - smoothstep(1.8, 5.5, dist);
-        let alpha = (1.0 - shadow) * 0.52 * fade;
-        return vec4<f32>(0.008, 0.01, 0.018, alpha);
+        let alpha = (1.0 - shadow) * 0.50 * fade;
+        return vec4<f32>(0.0, 0.0, 0.0, alpha);
     }
 
+    let flags = u32(u.mat_params.z + 0.5);
     var albedo = u.base_color.rgb;
-    if (u.mat_params.z > 0.5) {
+    if ((flags & 1u) != 0u) {
         let tex_col = textureSample(t_color, s_color, in.uv);
         albedo = albedo * tex_col.rgb;
+    }
+
+    var roughness = clamp(u.mat_params.x, 0.06, 1.0);
+    var metallic = clamp(u.mat_params.y, 0.0, 1.0);
+    if ((flags & 2u) != 0u) {
+        let mr = textureSample(t_mr, s_color, in.uv);
+        roughness = clamp(mr.g, 0.06, 1.0);
+        metallic = clamp(mr.b, 0.0, 1.0);
     }
 
     var N = normalize(in.normal);
@@ -102,50 +165,41 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         N = -N;
     }
 
-    let roughness = clamp(u.mat_params.x, 0.08, 1.0);
-    let metallic = clamp(u.mat_params.y, 0.0, 1.0);
-    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
     let nov = max(dot(N, V), 0.0);
-    let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - nov, 5.0);
+    let F0 = mix(vec3<f32>(0.04), albedo, metallic);
+    let F_env = F0 + (max(vec3<f32>(1.0 - roughness), F0) - F0) * pow(1.0 - nov, 5.0);
+    let kD = (vec3<f32>(1.0) - F_env) * (1.0 - metallic);
+    let R = reflect(-V, N);
+
+    // Studio IBL diffuse irradiance + specular reflection (Blender Material Preview look)
+    let env_diff = sample_studio_env(N, 0.95);
+    let env_spec = sample_studio_env(R, roughness);
 
     var lit = vec3<f32>(0.0);
 
     if (u.sun_dir.w > 0.5) {
-        // Directional Sun ON + warm key + cool sky bounce
+        // Directional Sun ON + balanced studio ambient so shadows are soft & colors stay accurate
         let L = normalize(u.sun_dir.xyz);
-        let H = normalize(V + L);
         let ndl = max(dot(N, L), 0.0);
-        let ndh = max(dot(N, H), 0.0);
-        let spec_pow = mix(140.0, 10.0, roughness * roughness);
-        let spec = pow(ndh, spec_pow) * mix(0.35, 1.15, metallic) * ndl;
-
-        let sun_col = vec3<f32>(1.0, 0.96, 0.88) * 1.65;
-        let sky_hemi = mix(vec3<f32>(0.10, 0.12, 0.18), vec3<f32>(0.26, 0.30, 0.40), N.y * 0.5 + 0.5);
-        let diffuse = albedo * (1.0 - metallic * 0.65) * ndl;
-        lit = albedo * sky_hemi + (diffuse + fresnel * spec) * sun_col * shadow;
+        let sun_col = vec3<f32>(1.0, 0.97, 0.92) * 2.15;
+        let direct_diff = (albedo * (1.0 - metallic) / 3.14159265) * ndl;
+        let direct_spec = ggx_spec(N, V, L, roughness, F0);
+        let direct = (direct_diff + direct_spec) * sun_col * shadow;
+        let ibl = (kD * albedo * env_diff + F_env * env_spec * mix(0.85, 0.25, roughness)) * 0.42;
+        lit = ibl + direct;
     } else {
-        // Studio 3-point all-around lighting (Sun OFF)
-        let hemi = mix(vec3<f32>(0.34, 0.38, 0.46), vec3<f32>(0.84, 0.88, 0.95), N.y * 0.5 + 0.5);
-        let l1 = normalize(vec3<f32>(0.6, 0.85, 0.7));
-        let l2 = normalize(vec3<f32>(-0.75, 0.45, -0.6));
-        let l3 = normalize(vec3<f32>(0.0, -0.7, 0.45));
-        let d1 = max(dot(N, l1), 0.0) * 0.38;
-        let d2 = max(dot(N, l2), 0.0) * 0.30;
-        let d3 = max(dot(N, l3), 0.0) * 0.18;
-
-        let H1 = normalize(V + l1);
-        let H2 = normalize(V + l2);
-        let spec_pow = mix(96.0, 10.0, roughness * roughness);
-        let spec1 = pow(max(dot(N, H1), 0.0), spec_pow) * 0.28;
-        let spec2 = pow(max(dot(N, H2), 0.0), spec_pow) * 0.16;
-        lit = albedo * (1.0 - metallic * 0.35) * (hemi + vec3<f32>(d1 + d2 + d3)) + fresnel * (spec1 + spec2);
+        // Sun OFF: Exact neutral Blender Material Preview (Viewport Shading) studio lighting
+        let ibl = (kD * albedo * env_diff * 0.92 + F_env * env_spec * mix(0.95, 0.30, roughness));
+        let l1 = normalize(vec3<f32>(0.55, 0.80, 0.65));
+        let l2 = normalize(vec3<f32>(-0.70, 0.45, -0.55));
+        let d1 = max(dot(N, l1), 0.0) * 0.55;
+        let d2 = max(dot(N, l2), 0.0) * 0.35;
+        let direct_diff = albedo * (1.0 - metallic) * (d1 + d2) * 0.42;
+        let direct_spec = (ggx_spec(N, V, l1, roughness, F0) * 0.65 + ggx_spec(N, V, l2, roughness, F0) * 0.35);
+        lit = ibl + direct_diff + direct_spec;
     }
 
-    // Subtle rim light for clean 3D silhouette
-    let rim = pow(1.0 - nov, 3.2) * 0.11;
-    lit = lit + vec3<f32>(0.72, 0.83, 1.0) * rim;
-
-    return vec4<f32>(aces_tonemap(lit), 1.0);
+    return vec4<f32>(pbr_neutral_tonemap(lit), 1.0);
 }
 "#;
 
@@ -170,7 +224,7 @@ struct GpuPart {
     base_color: [f32; 4],
     roughness: f32,
     metallic: f32,
-    has_texture: f32,
+    tex_flags: f32,
 }
 
 pub struct Renderer3D {
@@ -190,6 +244,7 @@ pub struct Renderer3D {
     height: u32,
     msaa_view: Option<wgpu::TextureView>,
     color_tex: Option<wgpu::Texture>,
+    color_view: Option<wgpu::TextureView>,
     depth_view: Option<wgpu::TextureView>,
     readback_buf: Option<wgpu::Buffer>,
     padded_bytes_per_row: u32,
@@ -264,6 +319,16 @@ impl Renderer3D {
                     binding: 4,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -407,7 +472,7 @@ impl Renderer3D {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             },
@@ -416,7 +481,6 @@ impl Renderer3D {
         );
         let white_tex_view = white_tex.create_view(&Default::default());
 
-        // Ground shadow-catcher quad
         let s = 12.0;
         let g_verts = [
             Vertex { pos: [-s, 0.0, -s], normal: [0.0, 1.0, 0.0], uv: [0.0, 0.0] },
@@ -433,12 +497,13 @@ impl Renderer3D {
             &shadow_view,
             &shadow_sampler,
             &white_tex_view,
+            &white_tex_view,
             &g_verts,
             &g_idx,
             [1.0; 4],
             1.0,
             0.0,
-            false,
+            0.0,
         );
 
         Ok(Self {
@@ -458,6 +523,7 @@ impl Renderer3D {
             height: 0,
             msaa_view: None,
             color_tex: None,
+            color_view: None,
             depth_view: None,
             readback_buf: None,
             padded_bytes_per_row: 0,
@@ -472,13 +538,14 @@ impl Renderer3D {
         sampler: &wgpu::Sampler,
         shadow_view: &wgpu::TextureView,
         shadow_sampler: &wgpu::Sampler,
-        tex_view: &wgpu::TextureView,
+        base_tex_view: &wgpu::TextureView,
+        mr_tex_view: &wgpu::TextureView,
         vertices: &[Vertex],
         indices: &[u32],
         base_color: [f32; 4],
         roughness: f32,
         metallic: f32,
-        has_tex: bool,
+        tex_flags: f32,
     ) -> GpuPart {
         let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
@@ -497,17 +564,16 @@ impl Renderer3D {
             mapped_at_creation: false,
         });
 
-        let has_texture = if has_tex { 1.0 } else { 0.0 };
-
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: bgl,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(tex_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(base_tex_view) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(shadow_view) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(shadow_sampler) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(mr_tex_view) },
             ],
         });
 
@@ -530,18 +596,22 @@ impl Renderer3D {
             base_color,
             roughness,
             metallic,
-            has_texture,
+            tex_flags,
         }
     }
 
     pub fn upload_scene(&mut self, scene: LoadedScene) {
         self.parts.clear();
 
-        // Upload each unique texture ONCE and share across all parts
         let uploaded_views: Vec<wgpu::TextureView> = scene
             .textures
             .into_iter()
             .map(|td| {
+                let format = if td.is_srgb {
+                    wgpu::TextureFormat::Rgba8UnormSrgb
+                } else {
+                    wgpu::TextureFormat::Rgba8Unorm
+                };
                 let tex = self.device.create_texture_with_data(
                     &self.queue,
                     &wgpu::TextureDescriptor {
@@ -554,7 +624,7 @@ impl Renderer3D {
                         mip_level_count: 1,
                         sample_count: 1,
                         dimension: wgpu::TextureDimension::D2,
-                        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                        format,
                         usage: wgpu::TextureUsages::TEXTURE_BINDING,
                         view_formats: &[],
                     },
@@ -566,10 +636,22 @@ impl Renderer3D {
             .collect();
 
         for part in scene.parts {
-            let (tex_view, has_tex) = match part.material.texture_idx.and_then(|i| uploaded_views.get(i)) {
-                Some(v) => (v, true),
-                None => (&self.white_tex_view, false),
+            let mut flags = 0u32;
+            let base_view = match part.material.base_tex_idx.and_then(|i| uploaded_views.get(i)) {
+                Some(v) => {
+                    flags |= 1;
+                    v
+                }
+                None => &self.white_tex_view,
             };
+            let mr_view = match part.material.mr_tex_idx.and_then(|i| uploaded_views.get(i)) {
+                Some(v) => {
+                    flags |= 2;
+                    v
+                }
+                None => &self.white_tex_view,
+            };
+
             let gpu = Self::build_gpu_part(
                 &self.device,
                 &self.bgl,
@@ -577,13 +659,14 @@ impl Renderer3D {
                 &self.sampler,
                 &self.shadow_view,
                 &self.shadow_sampler,
-                tex_view,
+                base_view,
+                mr_view,
                 &part.vertices,
                 &part.indices,
                 part.material.base_color,
                 part.material.roughness,
                 part.material.metallic,
-                has_tex,
+                flags as f32,
             );
             self.parts.push(gpu);
         }
@@ -641,6 +724,7 @@ impl Renderer3D {
         });
 
         self.msaa_view = Some(msaa_tex.create_view(&Default::default()));
+        self.color_view = Some(color_tex.create_view(&Default::default()));
         self.color_tex = Some(color_tex);
         self.depth_view = Some(depth_tex.create_view(&Default::default()));
         self.readback_buf = Some(readback_buf);
@@ -688,7 +772,7 @@ impl Renderer3D {
                 cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 1.0],
                 sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, sun_flag],
                 base_color: part.base_color,
-                mat_params: [part.roughness, part.metallic, part.has_texture, 0.0],
+                mat_params: [part.roughness, part.metallic, part.tex_flags, 0.0],
             };
             self.queue.write_buffer(&part.uniform_buf, 0, bytemuck::bytes_of(&u));
         }
@@ -705,13 +789,12 @@ impl Renderer3D {
 
         let msaa_view = self.msaa_view.as_ref().unwrap();
         let color_tex = self.color_tex.as_ref().unwrap();
-        let color_view = color_tex.create_view(&Default::default());
+        let color_view = self.color_view.as_ref().unwrap();
         let depth_view = self.depth_view.as_ref().unwrap();
         let readback_buf = self.readback_buf.as_ref().unwrap();
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
 
-        // 1. Shadow pass (when Sun is ON)
         if sun_enabled {
             let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shadow-pass"),
@@ -735,15 +818,15 @@ impl Renderer3D {
             }
         }
 
-        // 2. Main render pass
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: msaa_view,
-                    resolve_target: Some(&color_view),
+                    resolve_target: Some(color_view),
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.024, g: 0.028, b: 0.044, a: 1.0 }),
+                        // True linear #07080c matching GPUI canvas
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0021, g: 0.0025, b: 0.0044, a: 1.0 }),
                         store: wgpu::StoreOp::Discard,
                     },
                 })],
@@ -838,7 +921,8 @@ mod tests {
                     base_color: [0.8, 0.8, 0.8, 1.0],
                     roughness: 0.5,
                     metallic: 0.1,
-                    texture_idx: None,
+                    base_tex_idx: None,
+                    mr_tex_idx: None,
                 },
             }],
             target: Vec3::new(0.0, 0.5, 0.0),
@@ -855,8 +939,8 @@ mod tests {
     fn test_blend_ship_and_cart_speed_and_render() {
         let home = std::env::var("HOME").unwrap_or_default();
         for (name, out_png) in [
-            ("Coffee_Cart_CC0.blend", "/tmp/orbiq_cart_check.png"),
-            ("Ship_Pinnace_CC0.blend", "/tmp/orbiq_ship_check.png"),
+            ("Coffee_Cart_CC0.blend", "/tmp/orbiq_cart_v3.png"),
+            ("Ship_Pinnace_CC0.blend", "/tmp/orbiq_ship_v3.png"),
         ] {
             let p = std::path::PathBuf::from(&home).join("Desktop").join(name);
             if !p.exists() {
@@ -875,11 +959,11 @@ mod tests {
             let t1 = std::time::Instant::now();
             let _cached = crate::model::load_model(&p).expect("cached load_model failed");
             let warm = t1.elapsed();
-            println!("{name}: cold={cold:.2?}, warm(cached)={warm:.2?}, parts={n_parts}, textures={n_tex}");
+            println!("{name}: cold={cold:.2?}, warm(OBQF)={warm:.2?}, parts={n_parts}, textures={n_tex}");
 
             let mut r = Renderer3D::new().expect("Renderer3D::new failed");
             r.upload_scene(scene);
-            let pixels = r.render(960, 600, 0.85, 0.32, dist, target, true, 50.0);
+            let pixels = r.render(960, 600, 0.85, 0.32, dist, target, false, 50.0);
             let img = image::RgbaImage::from_raw(960, 600, pixels).unwrap();
             let _ = img.save(out_png);
         }

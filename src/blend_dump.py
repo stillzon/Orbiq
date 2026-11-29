@@ -28,7 +28,6 @@ def find_image_node(sock, visited=None):
     visited.add(node)
     if node.type == "TEX_IMAGE" and node.image:
         return node
-    # Traverse Mix, Reroute, Hue/Sat, ColorRamp, BrightContrast, Gamma, etc.
     for inp in node.inputs:
         if inp.is_linked:
             found = find_image_node(inp, visited)
@@ -60,10 +59,12 @@ def find_uv_map_name(tex_node, visited=None):
 
 
 def extract_material(mat):
-    base_color = [0.82, 0.85, 0.90, 1.0]
-    roughness = 0.48
+    base_color = [0.80, 0.80, 0.80, 1.0]
+    roughness = 0.50
     metallic = 0.0
-    img = None
+    base_img = None
+    rough_img = None
+    metal_img = None
     uv_name = None
 
     if mat and mat.use_nodes and mat.node_tree:
@@ -83,30 +84,44 @@ def extract_material(mat):
                 if bc_sock.is_linked:
                     tex_node = find_image_node(bc_sock)
                     if tex_node:
-                        img = tex_node.image
+                        base_img = tex_node.image
                         uv_name = find_uv_map_name(tex_node)
                         base_color = [1.0, 1.0, 1.0, 1.0]
                 else:
                     c = bc_sock.default_value
                     base_color = [float(c[0]), float(c[1]), float(c[2]), float(c[3])]
+
             r_sock = bsdf.inputs.get("Roughness")
-            if r_sock and not r_sock.is_linked:
-                roughness = float(r_sock.default_value)
+            if r_sock:
+                if r_sock.is_linked:
+                    tn = find_image_node(r_sock)
+                    if tn:
+                        rough_img = tn.image
+                else:
+                    roughness = float(r_sock.default_value)
+
             m_sock = bsdf.inputs.get("Metallic")
-            if m_sock and not m_sock.is_linked:
-                metallic = float(m_sock.default_value)
+            if m_sock:
+                if m_sock.is_linked:
+                    tn = find_image_node(m_sock)
+                    if tn:
+                        metal_img = tn.image
+                else:
+                    metallic = float(m_sock.default_value)
     elif mat:
         c = mat.diffuse_color
         base_color = [float(c[0]), float(c[1]), float(c[2]), float(c[3])]
         roughness = float(mat.roughness)
         metallic = float(mat.metallic)
 
-    return base_color, roughness, metallic, img, uv_name
+    return base_color, roughness, metallic, base_img, rough_img, metal_img, uv_name
 
 
-def extract_image_payload(img):
+def extract_image_payload(img, is_srgb=True, max_dim=1024):
     """Returns (kind, w, h, bytes): kind=1 encoded PNG/JPEG, kind=0 raw RGBA8."""
-    # Fast path 1: packed PNG/JPEG/WebP bytes straight from .blend (0.001s!)
+    if img is None:
+        return 0, 0, 0, b""
+    # Fast path 1: packed PNG/JPEG bytes straight from .blend
     if img.packed_file is not None:
         raw = bytes(img.packed_file.data)
         if raw[:8] == b"\x89PNG\r\n\x1a\n" or raw[:3] == b"\xff\xd8\xff":
@@ -124,7 +139,7 @@ def extract_image_payload(img):
             except Exception:
                 pass
 
-    # Fallback: read evaluated pixels via numpy (handles EXR, TGA, generated, etc.)
+    # Fallback: read evaluated pixels via numpy
     try:
         w, h = img.size[0], img.size[1]
         if w <= 0 or h <= 0:
@@ -132,11 +147,11 @@ def extract_image_payload(img):
         arr = np.empty(w * h * 4, dtype=np.float32)
         img.pixels.foreach_get(arr)
         arr = arr.reshape((h, w, 4))[::-1, :, :]
-        step = max(1, max(w, h) // 1024)
+        step = max(1, max(w, h) // max_dim)
         if step > 1:
             arr = arr[::step, ::step, :]
             h, w = arr.shape[0], arr.shape[1]
-        if img.is_float or img.depth > 32:
+        if is_srgb and (img.is_float or img.depth > 32):
             rgb = np.clip(arr[:, :, :3], 0.0, 1.0)
             srgb = np.where(rgb <= 0.0031308, rgb * 12.92, 1.055 * np.power(rgb, 1.0 / 2.4) - 0.055)
             out = np.empty((h, w, 4), dtype=np.uint8)
@@ -150,35 +165,41 @@ def extract_image_payload(img):
 
 
 tex_map = {}
-textures = []   # (kind, w, h, bytes)
+textures = []   # (kind, w, h, is_srgb_byte, bytes)
 mat_map = {}
-materials = []  # (base_color[4], roughness, metallic, tex_idx, uv_name)
+materials = []  # (base_color[4], roughness, metallic, base_tex_idx, rough_tex_idx, metal_tex_idx, uv_name)
+
+
+def register_tex(img, is_srgb=True, max_dim=1024):
+    if img is None:
+        return -1
+    key = (img.name, is_srgb)
+    if key in tex_map:
+        return tex_map[key]
+    kind, w, h, data = extract_image_payload(img, is_srgb=is_srgb, max_dim=max_dim)
+    if len(data) == 0:
+        return -1
+    idx = len(textures)
+    textures.append((kind, w, h, 1 if is_srgb else 0, data))
+    tex_map[key] = idx
+    return idx
 
 
 def get_mat_idx(mat):
     key = mat.name if mat else "__default__"
     if key in mat_map:
         return mat_map[key]
-    bc, rough, metal, img, uv_name = extract_material(mat)
-    tex_idx = -1
-    if img is not None:
-        if img.name in tex_map:
-            tex_idx = tex_map[img.name]
-        else:
-            kind, w, h, data = extract_image_payload(img)
-            if len(data) > 0:
-                tex_idx = len(textures)
-                textures.append((kind, w, h, data))
-                tex_map[img.name] = tex_idx
+    bc, rough, metal, base_img, rough_img, metal_img, uv_name = extract_material(mat)
+    base_idx = register_tex(base_img, is_srgb=True, max_dim=1024)
+    rough_idx = register_tex(rough_img, is_srgb=False, max_dim=512)
+    metal_idx = register_tex(metal_img, is_srgb=False, max_dim=512)
     idx = len(materials)
-    materials.append((bc, rough, metal, tex_idx, uv_name))
+    materials.append((bc, rough, metal, base_idx, rough_idx, metal_idx, uv_name))
     mat_map[key] = idx
     return idx
 
 
-# Blender Z-up -> Y-up
 z_to_y = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]], dtype=np.float32)
-
 mat_verts = {}
 
 
@@ -237,7 +258,6 @@ def collect_objects(objs, check_visibility=True):
             np.array([0.0, 1.0, 0.0], dtype=np.float32),
         )
 
-        # Default active_render UV layer
         default_uv = None
         for ul in mesh.uv_layers:
             if ul.active_render:
@@ -273,7 +293,7 @@ def collect_objects(objs, check_visibility=True):
         for local_mi in np.unique(tri_mats):
             mat = obj_mats[local_mi] if 0 <= local_mi < len(obj_mats) else None
             global_mi = get_mat_idx(mat)
-            uv_name = materials[global_mi][4]
+            uv_name = materials[global_mi][6]
             loop_uv = get_uv_array(uv_name)
 
             sel = tri_loops[tri_mats == local_mi].ravel()
@@ -292,17 +312,16 @@ def collect_objects(objs, check_visibility=True):
 
 collect_objects(bpy.context.view_layer.objects, check_visibility=True)
 if not mat_verts:
-    # Fallback for library/asset .blend files where meshes aren't linked to active view layer
     collect_objects(bpy.data.objects, check_visibility=False)
 
 with open(out_path, "wb") as f:
-    f.write(b"OBQ2")
+    f.write(b"OBQ3")
     f.write(struct.pack("<III", len(textures), len(materials), len(mat_verts)))
-    for kind, w, h, data in textures:
-        f.write(struct.pack("<IIII", kind, w, h, len(data)))
+    for kind, w, h, is_srgb, data in textures:
+        f.write(struct.pack("<IIIII", kind, w, h, is_srgb, len(data)))
         f.write(data)
-    for bc, rough, metal, tex_idx, _ in materials:
-        f.write(struct.pack("<6fi", bc[0], bc[1], bc[2], bc[3], rough, metal, tex_idx))
+    for bc, rough, metal, base_idx, rough_idx, metal_idx, _ in materials:
+        f.write(struct.pack("<6fiii", bc[0], bc[1], bc[2], bc[3], rough, metal, base_idx, rough_idx, metal_idx))
     for mi, blocks in mat_verts.items():
         merged = np.concatenate(blocks, axis=0)
         f.write(struct.pack("<II", mi, len(merged)))
