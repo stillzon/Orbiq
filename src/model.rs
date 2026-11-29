@@ -136,7 +136,7 @@ fn find_blender_executable() -> PathBuf {
     }
 }
 
-fn decode_and_resize_texture(raw: &[u8], is_srgb: bool, max_dim: u32) -> Option<TextureData> {
+pub(crate) fn decode_and_resize_texture(raw: &[u8], is_srgb: bool, max_dim: u32) -> Option<TextureData> {
     let img = image::load_from_memory(raw).ok()?;
     let img = if img.width() > max_dim || img.height() > max_dim {
         img.resize(max_dim, max_dim, FilterType::Triangle)
@@ -152,7 +152,7 @@ fn decode_and_resize_texture(raw: &[u8], is_srgb: bool, max_dim: u32) -> Option<
     })
 }
 
-fn pack_mr_texture(
+pub(crate) fn pack_mr_texture(
     rough: Option<&TextureData>,
     metal: Option<&TextureData>,
     default_rough: f32,
@@ -202,7 +202,7 @@ fn pack_mr_texture(
     })
 }
 
-fn write_fast_cache(path: &Path, scene: &LoadedScene) {
+pub(crate) fn write_fast_cache(path: &Path, scene: &LoadedScene) {
     let mut buf: Vec<u8> = Vec::with_capacity(4 * 1024 * 1024);
     buf.extend_from_slice(b"OBQF");
     buf.extend_from_slice(&(scene.textures.len() as u32).to_le_bytes());
@@ -327,6 +327,12 @@ fn load_blend_fast(src: &Path) -> Result<LoadedScene, String> {
             return Ok(scene);
         }
         let _ = fs::remove_file(&fast_path);
+    }
+
+    // Try pure-Rust native .blend parser first (zero Blender startup overhead!)
+    if let Ok(scene) = crate::blend_native::load_blend_native(src) {
+        write_fast_cache(&fast_path, &scene);
+        return Ok(scene);
     }
 
     let script_path = cache_dir().join("blend_dump_v3.py");
@@ -639,7 +645,7 @@ pub fn load_model(path: &Path) -> Result<LoadedScene, String> {
     }
 }
 
-fn normalize_parts(parts: &mut [MeshPart]) -> (Vec3, f32) {
+pub(crate) fn normalize_parts(parts: &mut [MeshPart]) -> (Vec3, f32) {
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);
     for part in parts.iter() {

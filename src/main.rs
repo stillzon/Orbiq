@@ -1,5 +1,7 @@
+mod blend_native;
 mod model;
 mod renderer;
+mod thumbnails;
 
 use glam::Vec3;
 use gpui::prelude::*;
@@ -11,7 +13,7 @@ use gpui::{
 };
 use image::{Frame, RgbaImage};
 use renderer::Renderer3D;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -441,7 +443,96 @@ impl Render for OrbiqApp {
     }
 }
 
+fn handle_cli() -> Option<i32> {
+    let args: Vec<String> = std::env::args().collect();
+    let Some(flag) = args.get(1).map(|s| s.as_str()) else {
+        return None;
+    };
+
+    match flag {
+        "--thumbnail" | "--thumb" => {
+            let Some(in_p) = args.get(2) else {
+                eprintln!("Usage: orbiq --thumbnail <input> <output.png> [size]");
+                return Some(2);
+            };
+            let Some(out_p) = args.get(3) else {
+                eprintln!("Usage: orbiq --thumbnail <input> <output.png> [size]");
+                return Some(2);
+            };
+            let size = args
+                .get(4)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(256);
+            match thumbnails::render_thumbnail_to_png(Path::new(in_p), Path::new(out_p), size) {
+                Ok(()) => Some(0),
+                Err(e) => {
+                    eprintln!("Thumbnail error: {e}");
+                    Some(1)
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        "--cache-thumbnails" => {
+            let dir = args.get(2).map(PathBuf::from).unwrap_or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|h| PathBuf::from(h).join("Desktop"))
+                    .unwrap_or_else(|| PathBuf::from("."))
+            });
+            match thumbnails::cache_folder_thumbnails(&dir) {
+                Ok((ok, err)) => {
+                    println!("Cached {ok} thumbnails ({err} failed) in {}", dir.display());
+                    Some(if ok > 0 || err == 0 { 0 } else { 1 })
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    Some(1)
+                }
+            }
+        }
+        "--install-thumbnails" => match thumbnails::install_thumbnails() {
+            Ok(msg) => {
+                println!("{msg}");
+                Some(0)
+            }
+            Err(e) => {
+                eprintln!("Install thumbnails failed: {e}");
+                Some(1)
+            }
+        },
+        "--uninstall-thumbnails" => match thumbnails::uninstall_thumbnails() {
+            Ok(msg) => {
+                println!("{msg}");
+                Some(0)
+            }
+            Err(e) => {
+                eprintln!("Uninstall thumbnails failed: {e}");
+                Some(1)
+            }
+        },
+        "--help" | "-h" => {
+            println!("Orbiq - Instant 3D model viewer");
+            println!("Usage:");
+            println!("  orbiq [model-file]");
+            println!("  orbiq --thumbnail <input> <output.png> [size]");
+            println!("  orbiq --install-thumbnails");
+            println!("  orbiq --uninstall-thumbnails");
+            #[cfg(target_os = "linux")]
+            println!("  orbiq --cache-thumbnails [folder]");
+            Some(0)
+        }
+        _ => None,
+    }
+}
+
 fn main() {
+    if let Some(code) = handle_cli() {
+        std::process::exit(code);
+    }
+
+    std::thread::spawn(|| {
+        thumbnails::ensure_thumbnails_registered_silent();
+    });
+
     let file_arg = std::env::args().nth(1).map(PathBuf::from);
     let title: SharedString = match &file_arg {
         Some(p) => {

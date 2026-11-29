@@ -742,6 +742,42 @@ impl Renderer3D {
         sun_enabled: bool,
         sun_angle_deg: f32,
     ) -> Vec<u8> {
+        self.render_internal(
+            width,
+            height,
+            yaw,
+            pitch,
+            distance,
+            target,
+            sun_enabled,
+            sun_angle_deg,
+            false,
+        )
+    }
+
+    pub fn render_thumbnail(
+        &mut self,
+        size: u32,
+        yaw: f32,
+        pitch: f32,
+        distance: f32,
+        target: Vec3,
+    ) -> Vec<u8> {
+        self.render_internal(size, size, yaw, pitch, distance, target, false, 50.0, true)
+    }
+
+    fn render_internal(
+        &mut self,
+        width: u32,
+        height: u32,
+        yaw: f32,
+        pitch: f32,
+        distance: f32,
+        target: Vec3,
+        sun_enabled: bool,
+        sun_angle_deg: f32,
+        transparent_bg: bool,
+    ) -> Vec<u8> {
         let w = width.max(64);
         let h = height.max(64);
         self.ensure_targets(w, h);
@@ -825,8 +861,12 @@ impl Renderer3D {
                     view: msaa_view,
                     resolve_target: Some(color_view),
                     ops: wgpu::Operations {
-                        // True linear #07080c matching GPUI canvas
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0021, g: 0.0025, b: 0.0044, a: 1.0 }),
+                        load: if transparent_bg {
+                            wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })
+                        } else {
+                            // True linear #07080c matching GPUI canvas
+                            wgpu::LoadOp::Clear(wgpu::Color { r: 0.0021, g: 0.0025, b: 0.0044, a: 1.0 })
+                        },
                         store: wgpu::StoreOp::Discard,
                     },
                 })],
@@ -895,6 +935,19 @@ impl Renderer3D {
         }
         drop(data);
         readback_buf.unmap();
+
+        if transparent_bg {
+            // Un-premultiply 4x MSAA edge coverage on transparent background for crisp halo-free PNGs
+            for px in rgba.chunks_exact_mut(4) {
+                let a = px[3];
+                if a > 0 && a < 255 {
+                    let inv = 255.0 / (a as f32);
+                    px[0] = ((px[0] as f32 * inv).round()).clamp(0.0, 255.0) as u8;
+                    px[1] = ((px[1] as f32 * inv).round()).clamp(0.0, 255.0) as u8;
+                    px[2] = ((px[2] as f32 * inv).round()).clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
 
         rgba
     }
