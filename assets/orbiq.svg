@@ -1,16 +1,96 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
   <defs>
+    <!-- Deep obsidian studio backdrop -->
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#141926"/>
-      <stop offset="100%" stop-color="#07080c"/>
+      <stop offset="0%" stop-color="#141824"/>
+      <stop offset="55%" stop-color="#0b0d14"/>
+      <stop offset="100%" stop-color="#050609"/>
     </linearGradient>
-    <linearGradient id="ring" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#ffd27d"/>
-      <stop offset="100%" stop-color="#7ec8e3"/>
+
+    <!-- Subtle top-left rim light on sharp frame -->
+    <linearGradient id="frame-stroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#3c4660"/>
+      <stop offset="45%" stop-color="#1e2433"/>
+      <stop offset="100%" stop-color="#2c354c"/>
     </linearGradient>
+
+    <!-- Ambient glow behind cube -->
+    <radialGradient id="glow" cx="50%" cy="48%" r="42%">
+      <stop offset="0%" stop-color="#56b8e6" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#f5b855" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Sharp orbit ring gradient (warm gold to crisp ice cyan) -->
+    <linearGradient id="ring-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffcf70"/>
+      <stop offset="50%" stop-color="#ff9b42"/>
+      <stop offset="100%" stop-color="#5cd6ff"/>
+    </linearGradient>
+
+    <!-- Faceted 3D cube faces -->
+    <linearGradient id="face-top" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#3a4766"/>
+      <stop offset="100%" stop-color="#242d42"/>
+    </linearGradient>
+    <linearGradient id="face-left" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#232c42"/>
+      <stop offset="100%" stop-color="#131826"/>
+    </linearGradient>
+    <linearGradient id="face-right" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#181f30"/>
+      <stop offset="100%" stop-color="#0d111b"/>
+    </linearGradient>
+
+    <!-- Crisp edge highlight gradient -->
+    <linearGradient id="edge-grad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="50%" stop-color="#dbe7f7"/>
+      <stop offset="100%" stop-color="#8fa4c4"/>
+    </linearGradient>
+
+    <!-- Clip for front half of orbit ring (passes in front of cube) -->
+    <clipPath id="front-half">
+      <polygon points="0,248 512,248 512,512 0,512"/>
+    </clipPath>
+    <!-- Clip for back half of orbit ring (passes behind cube) -->
+    <clipPath id="back-half">
+      <polygon points="0,0 512,0 512,264 0,264"/>
+    </clipPath>
   </defs>
-  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#bg)" stroke="#232a3b" stroke-width="1.5"/>
-  <ellipse cx="32" cy="32" rx="22" ry="9" transform="rotate(-24 32 32)" fill="none" stroke="url(#ring)" stroke-width="2.2" opacity="0.85"/>
-  <path d="M32 18 L43 24.5 L43 37.5 L32 44 L21 37.5 L21 24.5 Z" fill="#1e2738" stroke="#e6ecf5" stroke-width="2" stroke-linejoin="round"/>
-  <path d="M21 24.5 L32 31 L43 24.5 M32 31 L32 44" fill="none" stroke="#e6ecf5" stroke-width="1.8" stroke-linejoin="round"/>
+
+  <!-- Sharp architectural dark square tile -->
+  <rect x="16" y="16" width="480" height="480" rx="4" fill="url(#bg)" stroke="url(#frame-stroke)" stroke-width="6"/>
+  <rect x="28" y="28" width="456" height="456" rx="2" fill="none" stroke="#ffffff" stroke-opacity="0.05" stroke-width="2"/>
+
+  <!-- Subtle radial ambient glow -->
+  <circle cx="256" cy="252" r="200" fill="url(#glow)"/>
+
+  <!-- Back half of orbit ring (behind cube, seamless stroke) -->
+  <g transform="rotate(-24 256 256)" clip-path="url(#back-half)">
+    <ellipse cx="256" cy="256" rx="192" ry="74" fill="none" stroke="url(#ring-grad)" stroke-width="15" stroke-linecap="butt"/>
+  </g>
+
+  <!-- Sharp isometric 3D cube (exact 30-degree geometry, mitered corners) -->
+  <!-- Top face -->
+  <polygon points="256,120 374,188 256,256 138,188" fill="url(#face-top)"/>
+  <!-- Left face -->
+  <polygon points="138,188 256,256 256,392 138,324" fill="url(#face-left)"/>
+  <!-- Right face -->
+  <polygon points="374,188 374,324 256,392 256,256" fill="url(#face-right)"/>
+
+  <!-- Outer sharp perimeter & inner Y-axis edges -->
+  <polygon points="256,120 374,188 374,324 256,392 138,324 138,188"
+           fill="none" stroke="url(#edge-grad)" stroke-width="10" stroke-linejoin="miter" stroke-miterlimit="6"/>
+  <path d="M138,188 L256,256 L374,188 M256,256 L256,392"
+        fill="none" stroke="url(#edge-grad)" stroke-width="8" stroke-linejoin="miter" stroke-linecap="butt"/>
+
+  <!-- Crisp center vertex diamond accent -->
+  <polygon points="256,246 266,256 256,266 246,256" fill="#ffffff"/>
+
+  <!-- Front half of orbit ring (sweeping cleanly across the front of the cube) -->
+  <g transform="rotate(-24 256 256)" clip-path="url(#front-half)">
+    <ellipse cx="256" cy="256" rx="192" ry="74" fill="none" stroke="#07090f" stroke-width="26" stroke-linecap="butt"/>
+    <ellipse cx="256" cy="256" rx="192" ry="74" fill="none" stroke="url(#ring-grad)" stroke-width="15" stroke-linecap="butt"/>
+  </g>
 </svg>
