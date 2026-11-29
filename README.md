@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/orbiq.svg" alt="Orbiq Logo" width="92" height="92" />
+  <img src="assets/orbiq.png" alt="Orbiq Logo" width="96" height="96" />
   <h1>Orbiq</h1>
   <p><strong>Instant, zero-bloat 3D model viewer with native <code>.blend</code> support &amp; auto thumbnails.</strong></p>
 
